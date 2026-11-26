@@ -1,0 +1,14 @@
+{
+  "name": "task-progress-bar",
+  "displayName": "实时动态任务进度条",
+  "version": "1.1.0",
+  "author": "Airrrrrrrrrr",
+  "repository": "https://github.com/Airrrrrrrrrr/antigravity-plugins",
+  "description": "跨设备便携版实时动态任务进度条插件（零依赖单文件打包；侧边栏与对话内 60 FPS 实时刷新平滑百分比、流光动画进度条与倒计时 ETA，有 Python 环境时自动联动桌面悬浮条）。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开实时任务进度条侧边栏面板",
+    "查看当前任务的实时进度与预计剩余时间",
+    "切换桌面悬浮进度条开关"
+  ]
+}
