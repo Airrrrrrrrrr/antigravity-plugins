@@ -353,7 +353,6 @@ const html = `<!doctype html>
           <span id="status-pill" class="status-pill idle">空闲</span>
         </div>
         <div class="actions">
-          <button id="btn-overlay" class="btn" type="button" title="一键开启或关闭 Windows 桌面悬浮条">桌面浮窗：已关</button>
           <button id="btn-pin" class="btn" type="button" title="完成后保持展开不自动收起">☆ 固定</button>
         </div>
       </div>

@@ -7258,7 +7258,6 @@ import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { spawn, execFileSync } from "node:child_process";
 
 // node_modules/zod/v3/external.js
 var external_exports = {};
@@ -21576,59 +21575,20 @@ var PLUGIN_ROOT = path.basename(__dirname) === "dist" ? path.resolve(__dirname, 
 var APP_URI = "ui://progress/app.html";
 var APP_MIME = "text/html;profile=mcp-app";
 var DEFAULT_AUTO_CLOSE_SEC = 8;
-var BAR_WIDTH = 20;
 var HOME_DIR = os.homedir();
 var DATA_DIR = process.env.AGENT_PROGRESS_DIR || path.join(HOME_DIR, ".config", "opencode");
 var STATE_FILE = process.env.AGENT_PROGRESS_STATE_FILE || path.join(DATA_DIR, "agent-progress-state.json");
-var LOCK_FILE = process.env.AGENT_PROGRESS_LOCK_FILE || path.join(DATA_DIR, "agent-progress-ui.lock");
-var MCP_LOCK_FILE = process.env.AGENT_PROGRESS_MCP_LOCK_FILE || path.join(DATA_DIR, "agent-progress-mcp.lock");
 function resolveFirstExisting(candidates) {
   for (const p of candidates) {
     if (p && fs.existsSync(p)) return p;
   }
   return candidates.find(Boolean) || "";
 }
-var OVERLAY_SCRIPT = resolveFirstExisting([
-  process.env.AGENT_PROGRESS_OVERLAY_SCRIPT,
-  path.join(PLUGIN_ROOT, "scripts", "progress_overlay.py"),
-  path.join(DATA_DIR, "skills", "task-progress-bar", "scripts", "progress_overlay.py")
-]);
 var HTML_PATH = resolveFirstExisting([
   process.env.PROGRESS_APP_HTML,
   path.join(PLUGIN_ROOT, "dist", "app.html"),
   path.join(PLUGIN_ROOT, "ui", "dist", "app.html")
 ]);
-function resolvePythonGuiExecutable() {
-  if (process.platform === "win32") {
-    for (const cmd of ["pythonw", "python"]) {
-      try {
-        const out = execFileSync("where.exe", [cmd], {
-          encoding: "utf8",
-          windowsHide: true,
-          timeout: 3e3
-        });
-        const candidates = out.split(/\r?\n/).map((s) => s.trim()).filter((s) => s && fs.existsSync(s));
-        const preferred = candidates.find((p) => !/WindowsApps/i.test(p)) || candidates[0];
-        if (preferred) return preferred;
-      } catch {
-      }
-    }
-    return null;
-  }
-  for (const cmd of ["python3", "python"]) {
-    try {
-      const out = execFileSync("which", [cmd], { encoding: "utf8", timeout: 3e3 });
-      const first = out.split(/\r?\n/).map((s) => s.trim()).find((s) => s && fs.existsSync(s));
-      if (first) return first;
-    } catch {
-    }
-  }
-  return null;
-}
-var PYTHON_GUI_EXE = resolvePythonGuiExecutable();
-var OVERLAY_SUPPORTED = Boolean(
-  PYTHON_GUI_EXE && OVERLAY_SCRIPT && fs.existsSync(OVERLAY_SCRIPT) && (process.platform === "win32" || process.platform === "darwin" || process.env.DISPLAY || process.env.WAYLAND_DISPLAY)
-);
 function readJsonSafe(filePath) {
   try {
     if (!fs.existsSync(filePath)) return null;
@@ -21651,60 +21611,6 @@ function writeJsonAtomic(filePath, data) {
     } catch {
     }
   }
-}
-function isOverlayRunning() {
-  const lock = readJsonSafe(LOCK_FILE);
-  if (!lock || !lock.pid || !lock.heartbeat_ts) return false;
-  const ageSec = Date.now() / 1e3 - Number(lock.heartbeat_ts);
-  if (ageSec > 8) return false;
-  try {
-    process.kill(Number(lock.pid), 0);
-    return true;
-  } catch {
-    return false;
-  }
-}
-function launchOverlayFromMcp() {
-  if (!OVERLAY_SUPPORTED) return false;
-  if (isOverlayRunning()) return true;
-  try {
-    const child = spawn(
-      PYTHON_GUI_EXE,
-      [OVERLAY_SCRIPT, "--state-file", STATE_FILE, "--lock-file", LOCK_FILE],
-      {
-        detached: true,
-        stdio: "ignore",
-        windowsHide: true
-      }
-    );
-    child.unref();
-    return true;
-  } catch {
-    return false;
-  }
-}
-function requestOverlayCloseFromMcp() {
-  const state = readJsonSafe(STATE_FILE) || {};
-  state.close_requested_ts = Date.now() / 1e3;
-  writeJsonAtomic(STATE_FILE, state);
-}
-function fmtDuration(seconds) {
-  const total = Math.max(0, Math.round(seconds));
-  const h = Math.floor(total / 3600);
-  const m = Math.floor(total % 3600 / 60);
-  const s = total % 60;
-  const pad = (n) => String(n).padStart(2, "0");
-  return h > 0 ? `${pad(h)}h ${pad(m)}m ${pad(s)}s` : `${pad(m)}m ${pad(s)}s`;
-}
-function fmtClock(tsSec) {
-  const d = new Date(tsSec * 1e3);
-  const pad = (n) => String(n).padStart(2, "0");
-  return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
-}
-function buildBar(pct) {
-  const p = Math.max(0, Math.min(100, Number(pct)));
-  const filled = Math.max(0, Math.min(BAR_WIDTH, Math.round(p / 100 * BAR_WIDTH)));
-  return "\u2588".repeat(filled) + "\u2591".repeat(BAR_WIDTH - filled);
 }
 function calibrateOnStep(state, newIndex, remainMin, now) {
   const stages = Array.isArray(state.stages) && state.stages.length > 0 ? state.stages : ["\u6267\u884C\u4E2D"];
@@ -21741,71 +21647,11 @@ function calibrateOnStep(state, newIndex, remainMin, now) {
     }
   }
 }
-function renderMarkdownBanner(state, now = Date.now() / 1e3) {
-  if (!state) {
-    return "> \u{1F4CA} **\u5B9E\u65BD\u8FDB\u5EA6**\uFF1A\u6682\u65E0\u8FDB\u884C\u4E2D\u7684\u8BA1\u65F6\u4EFB\u52A1";
-  }
-  const stages = Array.isArray(state.stages) && state.stages.length > 0 ? state.stages : ["\u6267\u884C\u4E2D"];
-  const totalStages = stages.length;
-  const curIdx = Math.max(1, Math.min(totalStages, Number(state.current_index ?? 1)));
-  const startTs = Number(state.start_ts ?? now);
-  const isDone = state.status === "done";
-  const doneTs = Number(state.done_ts ?? now);
-  const elapsed = isDone ? Math.max(0, doneTs - startTs) : Math.max(0, now - startTs);
-  let pct = 100;
-  let remainSec = 0;
-  let isOvertime = false;
-  let overtimeSec = 0;
-  if (!isDone) {
-    const hasItems = state.item_total != null && Number(state.item_total) > 0 && state.item_current != null;
-    if (hasItems) {
-      pct = Math.max(0, Math.min(99.9, Number(state.item_current) / Number(state.item_total) * 100));
-    } else {
-      let floor = (curIdx - 1) / totalStages * 100;
-      let ceil = curIdx / totalStages * 100;
-      if (curIdx === totalStages) ceil = Math.min(ceil, 99);
-      if (state.custom_pct != null) {
-        floor = Math.max(floor, Math.min(98.5, Number(state.custom_pct)));
-        if (ceil <= floor + 0.5) ceil = Math.min(99, floor + Math.max(2, (100 - floor) * 0.5));
-      }
-      const stageStart = Number(state.stage_start_ts ?? state.updated_ts ?? startTs);
-      const stageEst = Math.max(10, Number(state.stage_est_sec ?? 60));
-      const u = Math.max(0, now - stageStart) / stageEst;
-      const frac = u <= 0.82 ? u : 0.82 + 0.15 * (1 - Math.exp(-(u - 0.82) * 1.15));
-      pct = Math.max(0.5, Math.min(99, floor + frac * (ceil - floor)));
-    }
-    if (state.override_remain_sec != null && state.override_remain_ts != null) {
-      const raw = Number(state.override_remain_sec) - Math.max(0, now - Number(state.override_remain_ts));
-      if (raw >= 0) remainSec = raw;
-      else {
-        isOvertime = true;
-        overtimeSec = -raw;
-      }
-    } else {
-      const cal = Math.max(15, Number(state.calibrated_total_sec ?? state.est_total_sec ?? 300));
-      const raw = cal - elapsed;
-      if (raw >= 0) remainSec = raw;
-      else {
-        isOvertime = true;
-        overtimeSec = -raw;
-      }
-    }
-  }
-  const pctStr = isDone ? "100%" : `${pct.toFixed(1)}%`;
-  const bar = buildBar(pct);
-  const etaStr = isDone ? `${fmtClock(doneTs)} (\u5DF2\u5B8C\u6210)` : isOvertime ? `\u6536\u5C3E\u4E2D (\u8D85\u51FA\u9884\u4F30 +${fmtDuration(overtimeSec)})` : `\u7EA6 ${fmtClock(now + remainSec)} (\u5269\u4F59 ~${fmtDuration(remainSec)})`;
-  const stageLabel = isDone ? `\u5DF2\u5B8C\u6210 (${totalStages}/${totalStages})\uFF1A${state.note || "\u5168\u90E8\u9636\u6BB5\u6267\u884C\u5B8C\u6BD5"}` : `[${curIdx}/${totalStages}] ${stages[curIdx - 1]}${state.note ? " \u2014 " + state.note : ""}`;
-  return [
-    `> \u{1F4CA} **\u5B9E\u65BD\u8FDB\u5EA6**\uFF1A\`[${bar}] ${pctStr}\` | **\u4EFB\u52A1**\uFF1A${state.task || "Agent \u4EFB\u52A1"}`,
-    `> \u23F1\uFE0F **\u5DF2\u6267\u884C\u65F6\u95F4**\uFF1A\`${fmtDuration(elapsed)}\` (\u59CB\u4E8E \`${fmtClock(startTs)}\`) | \u{1F3C1} **\u9884\u8BA1\u5B8C\u6210\u65F6\u95F4**\uFF1A\`${etaStr}\` | \u{1F4CD} **\u5F53\u524D\u9636\u6BB5**\uFF1A${stageLabel}`
-  ].join("\n");
-}
 function applyProgressAction(args) {
   const now = Date.now() / 1e3;
   const action = args.action;
   if (action === "status") {
-    const cur = readJsonSafe(STATE_FILE);
-    return renderMarkdownBanner(cur, now);
+    return readJsonSafe(STATE_FILE);
   }
   if (action === "start") {
     const stages = (args.stages || "\u51C6\u5907,\u6267\u884C,\u9A8C\u8BC1").split(",").map((s) => s.trim()).filter(Boolean);
@@ -21834,13 +21680,11 @@ function applyProgressAction(args) {
         { index: 1, name: stages[0], started_ts: now, ended_ts: null, note: args.note || "" }
       ],
       auto_close_sec: DEFAULT_AUTO_CLOSE_SEC,
-      no_ui: Boolean(args.noUi),
       status: "in_progress",
-      done_ts: null,
-      close_requested_ts: 0
+      done_ts: null
     };
     writeJsonAtomic(STATE_FILE, state);
-    return renderMarkdownBanner(state, now);
+    return state;
   }
   if (action === "step") {
     let state = readJsonSafe(STATE_FILE);
@@ -21860,7 +21704,6 @@ function applyProgressAction(args) {
         current_index: 1,
         stage_history: [],
         auto_close_sec: DEFAULT_AUTO_CLOSE_SEC,
-        no_ui: Boolean(args.noUi),
         status: "in_progress"
       };
     }
@@ -21894,13 +21737,12 @@ function applyProgressAction(args) {
     calibrateOnStep(state, newIdx, args.remainMin, now);
     state.status = "in_progress";
     state.done_ts = null;
-    state.close_requested_ts = 0;
     writeJsonAtomic(STATE_FILE, state);
-    return renderMarkdownBanner(state, now);
+    return state;
   }
   if (action === "tick") {
     const state = readJsonSafe(STATE_FILE);
-    if (!state) return "> \u{1F4CA} **\u5B9E\u65BD\u8FDB\u5EA6**\uFF1A\u6682\u65E0\u8FDB\u884C\u4E2D\u7684\u8BA1\u65F6\u4EFB\u52A1";
+    if (!state) return null;
     state.updated_ts = now;
     if (args.current !== void 0) state.item_current = args.current;
     if (args.total !== void 0) state.item_total = args.total;
@@ -21914,7 +21756,7 @@ function applyProgressAction(args) {
     }
     if (args.note !== void 0) state.note = args.note;
     writeJsonAtomic(STATE_FILE, state);
-    return renderMarkdownBanner(state, now);
+    return state;
   }
   if (action === "done") {
     const state = readJsonSafe(STATE_FILE) || {
@@ -21939,80 +21781,31 @@ function applyProgressAction(args) {
     if (state.auto_close_sec == null) state.auto_close_sec = DEFAULT_AUTO_CLOSE_SEC;
     if (state.item_total != null) state.item_current = state.item_total;
     writeJsonAtomic(STATE_FILE, state);
-    return renderMarkdownBanner(state, now);
+    return state;
   }
-  return "";
-}
-var lastWatchedMtime = 0;
-var lastAutoLaunchedTaskId = "";
-var lastHandledOpenTs = Date.now() / 1e3;
-function writeMcpHeartbeat() {
-  writeJsonAtomic(MCP_LOCK_FILE, {
-    pid: process.pid,
-    heartbeat_ts: Date.now() / 1e3
-  });
-}
-function cleanupMcpLock() {
-  try {
-    const cur = readJsonSafe(MCP_LOCK_FILE);
-    if (cur && Number(cur.pid) === process.pid) {
-      fs.unlinkSync(MCP_LOCK_FILE);
-    }
-  } catch {
-  }
-}
-function checkStateForOverlayAutoLaunch() {
-  if (!OVERLAY_SUPPORTED) return;
-  try {
-    if (!fs.existsSync(STATE_FILE)) return;
-    const stat = fs.statSync(STATE_FILE);
-    if (stat.mtimeMs === lastWatchedMtime) return;
-    lastWatchedMtime = stat.mtimeMs;
-    const state = readJsonSafe(STATE_FILE);
-    if (!state) return;
-    const nowSec = Date.now() / 1e3;
-    const openReq = Number(state.open_requested_ts || 0);
-    if (openReq > lastHandledOpenTs && nowSec - openReq < 15) {
-      lastHandledOpenTs = openReq;
-      launchOverlayFromMcp();
-      if (state.task_id) lastAutoLaunchedTaskId = String(state.task_id);
-      return;
-    }
-    if (state.status === "in_progress" && state.no_ui !== true && state.task_id && String(state.task_id) !== lastAutoLaunchedTaskId) {
-      const updatedTs = Number(state.updated_ts || state.start_ts || 0);
-      if (nowSec - updatedTs < 7200) {
-        lastAutoLaunchedTaskId = String(state.task_id);
-        launchOverlayFromMcp();
-      }
-    }
-  } catch {
-  }
+  return null;
 }
 function buildSnapshot() {
-  const state = readJsonSafe(STATE_FILE);
   return {
-    state,
-    serverNow: Date.now() / 1e3,
-    overlayRunning: isOverlayRunning(),
-    overlaySupported: OVERLAY_SUPPORTED
+    state: readJsonSafe(STATE_FILE),
+    serverNow: Date.now() / 1e3
   };
 }
 function summarizeSnapshot(snap) {
   const s = snap.state;
   if (!s) {
-    return "\u5F53\u524D\u6682\u65E0\u8FDB\u884C\u4E2D\u7684\u8FDB\u5EA6\u6761\u4EFB\u52A1\u3002\u8C03\u7528 update_progress \u6216 progress_timer.py start \u5373\u53EF\u5F00\u59CB\u5B9E\u65F6\u8DDF\u8E2A\u3002";
+    return "\u5F53\u524D\u6682\u65E0\u8FDB\u884C\u4E2D\u7684\u8FDB\u5EA6\u6761\u4EFB\u52A1\u3002";
   }
   const stages = Array.isArray(s.stages) ? s.stages : [];
   const idx = Math.max(1, Math.min(stages.length || 1, Number(s.current_index || 1)));
   const stageName = stages[idx - 1] || "\u6267\u884C\u4E2D";
   const statusLabel = s.status === "done" ? "\u5DF2\u5B8C\u6210 (100%)" : `\u8FDB\u884C\u4E2D [${idx}/${stages.length || 1}] ${stageName}`;
-  const overlayLabel = !snap.overlaySupported ? "\u672A\u68C0\u6D4B\u5230 Python \u6D6E\u7A97\u73AF\u5883" : snap.overlayRunning ? "\u5DF2\u5F00\u542F" : "\u672A\u5F00\u542F";
-  return `\u4EFB\u52A1\u300C${s.task || "Agent \u4EFB\u52A1"}\u300D\u72B6\u6001\uFF1A${statusLabel}${s.note ? " \u2014 " + s.note : ""} | \u684C\u9762\u60AC\u6D6E\u6761\uFF1A${overlayLabel}`;
+  return `\u4EFB\u52A1\u300C${s.task || "Agent \u4EFB\u52A1"}\u300D${statusLabel}${s.note ? " \u2014 " + s.note : ""}`;
 }
 var server = new McpServer(
   {
     name: "task-progress-bar",
-    version: "1.1.0"
+    version: "1.2.0"
   },
   {
     capabilities: {
@@ -22025,8 +21818,8 @@ server.registerResource(
   "progress_app_html",
   APP_URI,
   {
-    title: "\u5B9E\u65F6\u52A8\u6001\u4EFB\u52A1\u8FDB\u5EA6\u6761",
-    description: "\u7C7B\u6587\u4EF6\u4E0B\u8F7D\u98CE\u683C\u7684\u5B9E\u65F6\u52A8\u6001\u4EFB\u52A1\u8FDB\u5EA6\u6761\u754C\u9762\uFF08\u5E73\u6ED1\u767E\u5206\u6BD4\u3001\u6D41\u5149\u52A8\u753B\u3001\u5B9E\u65F6\u5012\u8BA1\u65F6 ETA\uFF09\u3002",
+    title: "\u5B9E\u65F6\u8FDB\u5EA6\u6761",
+    description: "Antigravity \u4FA7\u8FB9\u680F\u5355\u5B9E\u4F8B\u5B9E\u65F6\u52A8\u6001\u8FDB\u5EA6\u6761\uFF08\u5E73\u6ED1\u767E\u5206\u6BD4\u3001\u6D41\u5149\u52A8\u753B\u3001\u5B9E\u65F6\u5012\u8BA1\u65F6 ETA\uFF09\u3002",
     mimeType: APP_MIME,
     _meta: {
       ui: {
@@ -22063,30 +21856,26 @@ server.registerTool(
   "open_progress_panel",
   {
     title: "\u5B9E\u65F6\u8FDB\u5EA6\u6761",
-    description: "\u6253\u5F00\u6216\u5237\u65B0 Antigravity \u5B9E\u65F6\u52A8\u6001\u8FDB\u5EA6\u6761\u4FA7\u8FB9\u680F\u9762\u677F\uFF08\u8DE8\u8BBE\u5907\u514D\u914D\u7F6E\uFF0C\u5B9E\u65F6\u8DF3\u52A8\u767E\u5206\u6BD4\u4E0E\u9884\u8BA1\u5269\u4F59\u65F6\u95F4\uFF09\u3002\u652F\u6301\u7A7A\u53C2\u6570\u8C03\u7528\u3002",
-    inputSchema: {
-      ensureDesktopOverlay: external_exports.boolean().optional().describe("\u53EF\u9009\uFF1A\u662F\u5426\u540C\u65F6\u786E\u4FDD\u684C\u9762\u60AC\u6D6E\u8FDB\u5EA6\u6761\u5DF2\u5F00\u542F")
-    },
+    description: "\u5728 Antigravity \u4FA7\u8FB9\u680F\u6253\u5F00\uFF08\u6216\u805A\u7126\u5237\u65B0\uFF09\u5355\u4E00\u5B9E\u65F6\u52A8\u6001\u8FDB\u5EA6\u6761\u9762\u677F\uFF1B\u4E0D\u4F1A\u5728\u5BF9\u8BDD\u4E2D\u5185\u8054\u663E\u793A\uFF0C\u4E5F\u4E0D\u4F1A\u5F39\u51FA\u7CFB\u7EDF\u684C\u9762\u7A97\u53E3\u3002\u652F\u6301\u7A7A\u53C2\u6570\u8C03\u7528\u3002",
+    inputSchema: {},
     _meta: {
       ui: {
         resourceUri: APP_URI
       },
       "com.google.antigravity/ui": {
-        entrypoints: [
-          { type: "aux_pane", title: "\u5B9E\u65F6\u8FDB\u5EA6\u6761" },
-          { type: "global", title: "\u5B9E\u65F6\u8FDB\u5EA6\u6761" }
-        ]
+        entrypoints: [{ type: "aux_pane", title: "\u5B9E\u65F6\u8FDB\u5EA6\u6761" }]
       }
     }
   },
-  async (args) => {
-    if (args && args.ensureDesktopOverlay && OVERLAY_SUPPORTED) {
-      launchOverlayFromMcp();
-      await new Promise((r) => setTimeout(r, 400));
-    }
+  async () => {
     const snap = buildSnapshot();
     return {
-      content: [{ type: "text", text: summarizeSnapshot(snap) }],
+      content: [
+        {
+          type: "text",
+          text: `ok \u2014 \u4FA7\u8FB9\u680F\u5B9E\u65F6\u8FDB\u5EA6\u6761\u5DF2\u5C31\u7EEA\uFF08${summarizeSnapshot(snap)}\uFF09\u3002\u4EC5\u5728\u4FA7\u8FB9\u680F\u5C55\u793A\uFF0C\u8BF7\u52FF\u5728\u5BF9\u8BDD\u6B63\u6587\u590D\u8FF0\u6587\u672C\u8FDB\u5EA6\u6A2A\u5E45\u3002`
+        }
+      ],
       structuredContent: snap
     };
   }
@@ -22095,7 +21884,7 @@ server.registerTool(
   "update_progress",
   {
     title: "\u66F4\u65B0\u4EFB\u52A1\u5B9E\u65F6\u8FDB\u5EA6",
-    description: "\u76F4\u63A5\u542F\u52A8\u3001\u63A8\u8FDB\u3001\u5FAE\u8C03\u6216\u5B8C\u6210\u5B9E\u65F6\u4EFB\u52A1\u8FDB\u5EA6\u6761\uFF08\u7EAF Node.js \u539F\u751F\u5199\u5165\u5171\u4EAB\u72B6\u6001\uFF0C\u4E0D\u4F9D\u8D56 Python\uFF1B\u82E5\u672C\u673A\u6709 Python+Tkinter \u5219\u81EA\u52A8\u8054\u52A8\u684C\u9762\u60AC\u6D6E\u6761\uFF09\u3002",
+    description: "\u9759\u9ED8\u66F4\u65B0\u5171\u4EAB\u8FDB\u5EA6\u72B6\u6001\uFF08start/step/tick/done/status\uFF09\uFF0C\u7531\u4FA7\u8FB9\u680F\u5355\u4E00\u5B9E\u65F6\u8FDB\u5EA6\u6761\u9762\u677F\u81EA\u52A8\u5237\u65B0\uFF1B\u4E0D\u5728\u5BF9\u8BDD\u4E2D\u6E32\u67D3\u5361\u7247\uFF0C\u4E5F\u4E0D\u5F39\u51FA\u684C\u9762\u60AC\u6D6E\u7A97\u3002",
     inputSchema: {
       action: external_exports.enum(["start", "step", "tick", "done", "status"]).describe("\u64CD\u4F5C\u7C7B\u578B"),
       task: external_exports.string().optional().describe("start \u65F6\u5FC5\u586B\uFF1A\u4EFB\u52A1\u7B80\u79F0"),
@@ -22107,24 +21896,19 @@ server.registerTool(
       current: external_exports.number().optional().describe("\u53EF\u9009\uFF1A\u5F53\u524D\u5DF2\u5B8C\u6210\u5B50\u9879\u6570"),
       total: external_exports.number().optional().describe("\u53EF\u9009\uFF1A\u5B50\u9879\u603B\u6570"),
       unit: external_exports.string().optional().describe("\u53EF\u9009\uFF1A\u5B50\u9879\u5355\u4F4D\uFF0C\u5982 \u9875/\u6761/\u6587\u4EF6"),
-      note: external_exports.string().optional().describe("\u5F53\u524D\u9636\u6BB5\u52A8\u4F5C\u7B80\u8FF0"),
-      noUi: external_exports.boolean().optional().describe("\u53EF\u9009\uFF1A\u4E0D\u81EA\u52A8\u62C9\u8D77\u684C\u9762\u60AC\u6D6E\u6761")
-    },
-    _meta: {
-      ui: {
-        resourceUri: APP_URI
-      }
+      note: external_exports.string().optional().describe("\u5F53\u524D\u9636\u6BB5\u52A8\u4F5C\u7B80\u8FF0")
     }
   },
   async (args) => {
-    const banner = applyProgressAction(args);
-    if ((args.action === "start" || args.action === "step") && !args.noUi && OVERLAY_SUPPORTED) {
-      launchOverlayFromMcp();
-      await new Promise((r) => setTimeout(r, 300));
-    }
+    applyProgressAction(args);
     const snap = buildSnapshot();
     return {
-      content: [{ type: "text", text: banner || summarizeSnapshot(snap) }],
+      content: [
+        {
+          type: "text",
+          text: `ok (${args.action}) \u2014 ${summarizeSnapshot(snap)}\u3002\u8FDB\u5EA6\u4EC5\u5728\u4FA7\u8FB9\u680F\u5B9E\u65F6\u5C55\u793A\uFF0C\u8BF7\u52FF\u5728\u5BF9\u8BDD\u6B63\u6587\u8F93\u51FA\u6587\u672C\u8FDB\u5EA6\u6A2A\u5E45\u3002`
+        }
+      ],
       structuredContent: snap
     };
   }
@@ -22133,7 +21917,7 @@ server.registerTool(
   "app_get_progress",
   {
     title: "\u83B7\u53D6\u5B9E\u65F6\u8FDB\u5EA6\u5FEB\u7167",
-    description: "\u4F9B MCP App \u9762\u677F\u5185\u90E8\u8F6E\u8BE2\u6700\u65B0\u8FDB\u5EA6\u72B6\u6001\u6587\u4EF6\u3002",
+    description: "\u4F9B\u4FA7\u8FB9\u680F\u9762\u677F\u5185\u90E8\u8F6E\u8BE2\u6700\u65B0\u8FDB\u5EA6\u72B6\u6001\u6587\u4EF6\u3002",
     inputSchema: {},
     _meta: {
       ui: {
@@ -22149,50 +21933,5 @@ server.registerTool(
     };
   }
 );
-server.registerTool(
-  "app_toggle_overlay",
-  {
-    title: "\u5207\u6362\u684C\u9762\u60AC\u6D6E\u8FDB\u5EA6\u6761",
-    description: "\u4F9B MCP App \u9762\u677F\u4E00\u952E\u5F00\u542F\u6216\u5173\u95ED\u684C\u9762\u60AC\u6D6E\u8FDB\u5EA6\u6761\u3002",
-    inputSchema: {
-      action: external_exports.enum(["open", "close", "toggle"]).optional()
-    },
-    _meta: {
-      ui: {
-        visibility: ["app"]
-      }
-    }
-  },
-  async (args) => {
-    const running = isOverlayRunning();
-    const act = args?.action || "toggle";
-    const target = act === "toggle" ? running ? "close" : "open" : act;
-    if (target === "open") {
-      launchOverlayFromMcp();
-    } else {
-      requestOverlayCloseFromMcp();
-    }
-    await new Promise((r) => setTimeout(r, 500));
-    const snap = buildSnapshot();
-    return {
-      content: [{ type: "text", text: target }],
-      structuredContent: snap
-    };
-  }
-);
-writeMcpHeartbeat();
-var hbTimer = setInterval(writeMcpHeartbeat, 3e3);
-hbTimer.unref();
-var watchTimer = setInterval(checkStateForOverlayAutoLaunch, 400);
-watchTimer.unref();
-process.on("exit", cleanupMcpLock);
-process.on("SIGINT", () => {
-  cleanupMcpLock();
-  process.exit(0);
-});
-process.on("SIGTERM", () => {
-  cleanupMcpLock();
-  process.exit(0);
-});
 var transport = new StdioServerTransport();
 await server.connect(transport);

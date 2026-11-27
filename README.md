@@ -6,7 +6,7 @@
 
 | 插件目录 | 名称 | 版本 | 简介 |
 | :--- | :--- | :--- | :--- |
-| [`task-progress-bar/`](./task-progress-bar/) | 实时动态任务进度条 | `1.1.0` | 类文件下载进度条：Antigravity 侧边栏 / 全局实时面板（60 FPS 平滑百分比、流光进度条、每秒倒计时 ETA、阶段时间线），目标设备装有 Python + Tkinter 时自动联动桌面置顶悬浮条。 |
+| [`task-progress-bar/`](./task-progress-bar/) | 实时动态任务进度条 | `1.2.0` | 纯侧边栏单实例实时进度条：60 FPS 平滑百分比、流光动画、每秒倒计时 ETA 与阶段时间线；不在对话中多开内联卡片，也不在系统桌面弹窗，零 Python / 零 `node_modules` 依赖。 |
 
 ---
 
@@ -30,6 +30,4 @@ mkdir -p ~/.gemini/config/plugins
 cp -r /tmp/antigravity-plugins/task-progress-bar ~/.gemini/config/plugins/task-progress-bar
 ```
 
-放入目录后，Antigravity 会自动发现并加载插件（无需重启）：
-- 点击右侧边栏 **`+` 菜单 → 实时进度条** 或左侧栏即可打开实时进度条面板。
-- 若本机同时装有 Python（内置 `tkinter`），任务开始时会自动弹出可拖拽的桌面悬浮进度条；也可在侧边栏面板内一键开关。
+放入目录后，Antigravity 会自动发现并加载插件（无需重启），点击右侧边栏 **`+` 菜单 → 实时进度条** 即可打开。

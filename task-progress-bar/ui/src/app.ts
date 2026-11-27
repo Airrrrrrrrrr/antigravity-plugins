@@ -39,8 +39,6 @@ interface ProgressState {
 interface Snapshot {
   state: ProgressState | null;
   serverNow: number;
-  overlayRunning: boolean;
-  overlaySupported?: boolean;
 }
 
 function fmtDuration(seconds: number, compact = false): string {
@@ -211,7 +209,6 @@ function computeLiveMetrics(state: ProgressState | null, nowSec: number) {
   };
 }
 
-// ---- UI DOM References ----
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
 const elRoot = $("root-card");
@@ -232,15 +229,11 @@ const elStageList = $("stage-list");
 const elStageSection = $("stage-section");
 const elDoneBanner = $("done-banner");
 const elDoneBannerText = $("done-banner-text");
-const elBtnOverlay = $("btn-overlay") as HTMLButtonElement;
 const elBtnPin = $("btn-pin") as HTMLButtonElement;
 const elBtnExpand = $("btn-expand") as HTMLButtonElement;
 
-// ---- Runtime State ----
 let currentState: ProgressState | null = null;
-let clockOffsetSec = 0; // serverNow - localNow
-let overlayRunning = false;
-let overlaySupported = true;
+let clockOffsetSec = 0;
 let displayPct = 0;
 let lastTaskId = "";
 let pinned = false;
@@ -252,19 +245,12 @@ let lastFrameMs = performance.now();
 let pollInFlight = false;
 let lastStagesKey = "";
 
-const app = new App({ name: "task-progress-bar", version: "1.0.0" }, {});
+const app = new App({ name: "task-progress-bar", version: "1.2.0" }, {});
 
 function applySnapshot(snap: Snapshot | undefined | null) {
   if (!snap) return;
   if (typeof snap.serverNow === "number") {
     clockOffsetSec = snap.serverNow - Date.now() / 1000;
-  }
-  if (typeof snap.overlaySupported === "boolean") {
-    overlaySupported = snap.overlaySupported;
-  }
-  if (typeof snap.overlayRunning === "boolean") {
-    overlayRunning = snap.overlayRunning;
-    updateOverlayBtn();
   }
   const incoming = snap.state ?? null;
   const tid = incoming?.task_id || String(incoming?.start_ts ?? "");
@@ -279,25 +265,6 @@ function applySnapshot(snap: Snapshot | undefined | null) {
     lastStagesKey = "";
   }
   currentState = incoming;
-}
-
-function updateOverlayBtn() {
-  if (!overlaySupported) {
-    elBtnOverlay.textContent = "桌面浮窗：需Python";
-    elBtnOverlay.title = "当前设备未检测到 Python 环境；侧边栏面板可正常独立运行";
-    elBtnOverlay.disabled = true;
-    elBtnOverlay.classList.remove("active");
-    return;
-  }
-  elBtnOverlay.disabled = false;
-  elBtnOverlay.title = "一键开启或关闭桌面悬浮条";
-  if (overlayRunning) {
-    elBtnOverlay.textContent = "桌面浮窗：已开";
-    elBtnOverlay.classList.add("active");
-  } else {
-    elBtnOverlay.textContent = "桌面浮窗：已关";
-    elBtnOverlay.classList.remove("active");
-  }
 }
 
 function updatePinBtn() {
@@ -318,6 +285,7 @@ function renderStages(state: ProgressState | null, m: ReturnType<typeof computeL
     status: m.status,
     note: m.note,
     histLen: history.length,
+    collapsed: collapsedAfterDone,
   });
   if (key === lastStagesKey) return;
   lastStagesKey = key;
@@ -382,7 +350,6 @@ function renderFrame(nowMs: number) {
   const isDone = m.status === "done";
   const isIdle = m.status === "idle";
 
-  // 平滑插值百分比
   if (m.pct < displayPct - 25) {
     displayPct = m.pct;
   } else {
@@ -391,7 +358,6 @@ function renderFrame(nowMs: number) {
     if (Math.abs(m.pct - displayPct) < 0.04) displayPct = m.pct;
   }
 
-  // 完成后 8 秒倒计时收起详情（悬停暂停 / 固定跳过）
   if (isDone) {
     if (doneInitTaskId !== m.taskId) {
       doneInitTaskId = m.taskId;
@@ -500,7 +466,7 @@ async function pollServer() {
     const res = await app.callServerTool({ name: "app_get_progress", arguments: {} });
     applySnapshot((res as { structuredContent?: Snapshot })?.structuredContent);
   } catch {
-    // 忽略瞬时中断，下一秒继续轮询
+    // ignore transient errors
   } finally {
     pollInFlight = false;
   }
@@ -529,27 +495,7 @@ elBtnExpand.addEventListener("click", () => {
   updatePinBtn();
 });
 
-elBtnOverlay.addEventListener("click", async () => {
-  const caps = app.getHostCapabilities();
-  if (!caps?.serverTools) return;
-  elBtnOverlay.disabled = true;
-  try {
-    const res = await app.callServerTool({
-      name: "app_toggle_overlay",
-      arguments: { action: "toggle" },
-    });
-    applySnapshot((res as { structuredContent?: Snapshot })?.structuredContent);
-  } catch {
-    // ignore
-  } finally {
-    elBtnOverlay.disabled = false;
-  }
-});
-
-// 注册 MCP App 生命周期回调（必须在 connect() 前注册）
-app.ontoolinput = () => {
-  // 保持已有视图平滑过渡，无需清空闪屏
-};
+app.ontoolinput = () => {};
 
 app.ontoolresult = (result) => {
   applySnapshot((result as { structuredContent?: Snapshot })?.structuredContent);
@@ -562,7 +508,6 @@ app.onhostcontextchanged = (ctx) => {
 
 async function bootstrap() {
   updatePinBtn();
-  updateOverlayBtn();
   requestAnimationFrame(renderFrame);
   try {
     await app.connect();
