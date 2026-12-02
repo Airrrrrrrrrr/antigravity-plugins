@@ -1,13 +1,13 @@
 {
   "name": "task-progress-bar",
   "displayName": "实时动态任务进度条",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "author": "Airrrrrrrrrr",
   "repository": "https://github.com/Airrrrrrrrrr/antigravity-plugins",
-  "description": "跨设备便携版实时动态任务进度条插件（零依赖单文件打包；仅在 Antigravity 侧边栏单实例展示，60 FPS 实时刷新平滑百分比、流光动画与倒计时 ETA，不打扰对话正文与桌面屏幕）。",
+  "description": "跨设备便携版实时动态任务进度条插件（零依赖单文件打包；仅在 Antigravity 侧边栏单面板展示，支持多任务并行按 taskId 独立分卡片实时刷新平滑百分比、流光动画与倒计时 ETA，彻底避免标题与阶段错位）。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "打开侧边栏实时任务进度条面板",
-    "查看当前任务的实时进度与预计剩余时间"
+    "查看当前并行任务的实时进度与预计剩余时间"
   ]
 }

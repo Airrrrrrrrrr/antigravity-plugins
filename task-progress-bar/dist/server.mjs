@@ -21575,9 +21575,12 @@ var PLUGIN_ROOT = path.basename(__dirname) === "dist" ? path.resolve(__dirname, 
 var APP_URI = "ui://progress/app.html";
 var APP_MIME = "text/html;profile=mcp-app";
 var DEFAULT_AUTO_CLOSE_SEC = 8;
+var MAX_DONE_HISTORY = 8;
+var DONE_TTL_SEC = 4 * 3600;
 var HOME_DIR = os.homedir();
 var DATA_DIR = process.env.AGENT_PROGRESS_DIR || path.join(HOME_DIR, ".config", "opencode");
 var STATE_FILE = process.env.AGENT_PROGRESS_STATE_FILE || path.join(DATA_DIR, "agent-progress-state.json");
+var STATE_LOCK_FILE = `${STATE_FILE}.lock`;
 function resolveFirstExisting(candidates) {
   for (const p of candidates) {
     if (p && fs.existsSync(p)) return p;
@@ -21589,45 +21592,166 @@ var HTML_PATH = resolveFirstExisting([
   path.join(PLUGIN_ROOT, "dist", "app.html"),
   path.join(PLUGIN_ROOT, "ui", "dist", "app.html")
 ]);
-function readJsonSafe(filePath) {
+function sleepSync(ms) {
+  const sab = new SharedArrayBuffer(4);
+  const ia = new Int32Array(sab);
+  Atomics.wait(ia, 0, 0, ms);
+}
+function withFileLock(fn) {
+  const dir = path.dirname(STATE_LOCK_FILE);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  let fd = null;
+  const deadline = Date.now() + 2500;
+  while (Date.now() < deadline) {
+    try {
+      fd = fs.openSync(STATE_LOCK_FILE, "wx");
+      fs.writeSync(fd, `${process.pid}:${Date.now()}`);
+      break;
+    } catch (err) {
+      if (err && err.code === "EEXIST") {
+        try {
+          const st = fs.statSync(STATE_LOCK_FILE);
+          if (Date.now() - st.mtimeMs > 5e3) {
+            fs.unlinkSync(STATE_LOCK_FILE);
+            continue;
+          }
+        } catch {
+          continue;
+        }
+        sleepSync(15);
+      } else {
+        break;
+      }
+    }
+  }
   try {
-    if (!fs.existsSync(filePath)) return null;
-    const raw = fs.readFileSync(filePath, "utf8");
-    return JSON.parse(raw);
-  } catch {
-    return null;
+    return fn();
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch {
+      }
+      try {
+        fs.unlinkSync(STATE_LOCK_FILE);
+      } catch {
+      }
+    }
   }
 }
-function writeJsonAtomic(filePath, data) {
-  try {
-    const dir = path.dirname(filePath);
-    if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    const tmp = `${filePath}.${process.pid}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data, null, 2), "utf8");
-    fs.renameSync(tmp, filePath);
-  } catch {
+function readJsonSafe(filePath) {
+  for (let i = 0; i < 4; i++) {
     try {
-      fs.writeFileSync(filePath, JSON.stringify(data, null, 2), "utf8");
+      if (!fs.existsSync(filePath)) return null;
+      const raw = fs.readFileSync(filePath, "utf8");
+      if (!raw.trim()) return null;
+      return JSON.parse(raw);
+    } catch {
+      sleepSync(15);
+    }
+  }
+  return null;
+}
+function writeJsonAtomic(filePath, data) {
+  const dir = path.dirname(filePath);
+  if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  const tmp = `${filePath}.${process.pid}.${crypto.randomBytes(3).toString("hex")}.tmp`;
+  const payload = JSON.stringify(data, null, 2);
+  fs.writeFileSync(tmp, payload, "utf8");
+  for (let i = 0; i < 6; i++) {
+    try {
+      fs.renameSync(tmp, filePath);
+      return;
+    } catch {
+      sleepSync(20);
+    }
+  }
+  try {
+    fs.writeFileSync(filePath, payload, "utf8");
+  } finally {
+    try {
+      if (fs.existsSync(tmp)) fs.unlinkSync(tmp);
     } catch {
     }
   }
 }
-function calibrateOnStep(state, newIndex, remainMin, now) {
-  const stages = Array.isArray(state.stages) && state.stages.length > 0 ? state.stages : ["\u6267\u884C\u4E2D"];
+function normalizeStore(raw) {
+  if (!raw || typeof raw !== "object") {
+    return { version: 2, active_task_id: null, tasks: {} };
+  }
+  if (raw.version === 2 && raw.tasks && typeof raw.tasks === "object" && !Array.isArray(raw.tasks)) {
+    const cleanTasks = {};
+    for (const [k, v] of Object.entries(raw.tasks)) {
+      if (v && typeof v === "object") {
+        const tid = String(v.task_id || k);
+        cleanTasks[tid] = { ...v, task_id: tid };
+      }
+    }
+    return {
+      version: 2,
+      active_task_id: raw.active_task_id && cleanTasks[raw.active_task_id] ? raw.active_task_id : null,
+      tasks: cleanTasks
+    };
+  }
+  if (raw.task || raw.stages || raw.status) {
+    const tid = String(raw.task_id || `legacy-${Math.floor(Number(raw.start_ts || Date.now() / 1e3) * 1e3)}`);
+    return {
+      version: 2,
+      active_task_id: tid,
+      tasks: {
+        [tid]: { ...raw, task_id: tid }
+      }
+    };
+  }
+  return { version: 2, active_task_id: null, tasks: {} };
+}
+function readStore() {
+  return normalizeStore(readJsonSafe(STATE_FILE));
+}
+function pruneStore(store, nowSec) {
+  const doneList = Object.values(store.tasks).filter((t) => t.status === "done");
+  for (const t of doneList) {
+    const refTs = Number(t.done_ts ?? t.updated_ts ?? t.start_ts ?? 0);
+    if (nowSec - refTs > DONE_TTL_SEC) {
+      delete store.tasks[t.task_id];
+    }
+  }
+  const remainingDone = Object.values(store.tasks).filter((t) => t.status === "done").sort((a, b) => Number(b.done_ts ?? b.updated_ts ?? 0) - Number(a.done_ts ?? a.updated_ts ?? 0));
+  if (remainingDone.length > MAX_DONE_HISTORY) {
+    for (const old of remainingDone.slice(MAX_DONE_HISTORY)) {
+      delete store.tasks[old.task_id];
+    }
+  }
+  if (store.active_task_id && !store.tasks[store.active_task_id]) {
+    const active = Object.values(store.tasks).filter((t) => t.status !== "done").sort((a, b) => Number(b.updated_ts ?? b.start_ts ?? 0) - Number(a.updated_ts ?? a.start_ts ?? 0));
+    store.active_task_id = active[0]?.task_id || null;
+  }
+}
+function sortTasksForDisplay(tasksMap) {
+  const all = Object.values(tasksMap);
+  const running = all.filter((t) => t.status !== "done").sort((a, b) => Number(a.start_ts ?? 0) - Number(b.start_ts ?? 0));
+  const done = all.filter((t) => t.status === "done").sort((a, b) => Number(b.done_ts ?? b.updated_ts ?? 0) - Number(a.done_ts ?? a.updated_ts ?? 0));
+  return [...running, ...done];
+}
+function makeTaskId(nowSec) {
+  return `t-${Math.floor(nowSec * 1e3)}-${crypto.randomBytes(3).toString("hex")}`;
+}
+function calibrateOnStep(taskObj, newIndex, remainMin, now) {
+  const stages = Array.isArray(taskObj.stages) && taskObj.stages.length > 0 ? taskObj.stages : ["\u6267\u884C\u4E2D"];
   const totalStages = stages.length;
-  const estTotalSec = Math.max(15, Number(state.est_total_sec ?? 300));
-  const startTs = Number(state.start_ts ?? now);
+  const estTotalSec = Math.max(15, Number(taskObj.est_total_sec ?? 300));
+  const startTs = Number(taskObj.start_ts ?? now);
   const elapsed = Math.max(0, now - startTs);
   const remainingStages = Math.max(1, totalStages - newIndex + 1);
   if (remainMin !== void 0 && remainMin !== null) {
     const remSec = Math.max(5, Number(remainMin) * 60);
-    state.override_remain_sec = remSec;
-    state.override_remain_ts = now;
-    state.calibrated_total_sec = elapsed + remSec;
-    state.stage_est_sec = Math.max(10, remSec / remainingStages);
+    taskObj.override_remain_sec = remSec;
+    taskObj.override_remain_ts = now;
+    taskObj.calibrated_total_sec = elapsed + remSec;
+    taskObj.stage_est_sec = Math.max(10, remSec / remainingStages);
   } else {
-    state.override_remain_sec = null;
-    state.override_remain_ts = null;
+    taskObj.override_remain_sec = null;
+    taskObj.override_remain_ts = null;
     if (newIndex > 1) {
       const completedRatio = (newIndex - 1) / totalStages;
       const paceTotal = elapsed / Math.max(0.05, completedRatio);
@@ -21638,174 +21762,346 @@ function calibrateOnStep(state, newIndex, remainMin, now) {
         estTotalSec / totalStages * 0.35 * remainingStages
       );
       const remBudget = Math.max(minRem, blendedTotal - elapsed);
-      state.calibrated_total_sec = elapsed + remBudget;
-      state.stage_est_sec = Math.max(10, remBudget / remainingStages);
+      taskObj.calibrated_total_sec = elapsed + remBudget;
+      taskObj.stage_est_sec = Math.max(10, remBudget / remainingStages);
     } else {
       const remBudget = Math.max(15, estTotalSec - elapsed);
-      state.calibrated_total_sec = elapsed + remBudget;
-      state.stage_est_sec = Math.max(10, remBudget / totalStages);
+      taskObj.calibrated_total_sec = elapsed + remBudget;
+      taskObj.stage_est_sec = Math.max(10, remBudget / totalStages);
     }
   }
 }
-function applyProgressAction(args) {
-  const now = Date.now() / 1e3;
-  const action = args.action;
-  if (action === "status") {
-    return readJsonSafe(STATE_FILE);
+var sessionTaskMap = /* @__PURE__ */ new Map();
+function resolveTargetTask(store, args, sessionKey) {
+  const explicitId = typeof args.taskId === "string" ? args.taskId.trim() : "";
+  if (explicitId) {
+    return { taskId: explicitId, taskObj: store.tasks[explicitId] || null, ambiguous: null };
   }
-  if (action === "start") {
-    const stages = (args.stages || "\u51C6\u5907,\u6267\u884C,\u9A8C\u8BC1").split(",").map((s) => s.trim()).filter(Boolean);
-    if (stages.length === 0) stages.push("\u9636\u6BB5 1");
-    const estTotalSec = Math.max(20, Number(args.estMin ?? 5) * 60);
-    const taskId = `${Math.floor(now * 1e3)}-${crypto.randomBytes(3).toString("hex")}`;
-    const state = {
-      task_id: taskId,
-      task: args.task || "Agent \u4EFB\u52A1",
-      start_ts: now,
-      updated_ts: now,
-      stage_start_ts: now,
-      est_total_sec: estTotalSec,
-      calibrated_total_sec: estTotalSec,
-      stage_est_sec: Math.max(12, estTotalSec / stages.length),
-      stages,
-      current_index: 1,
-      note: args.note || "",
-      custom_pct: null,
-      override_remain_sec: null,
-      override_remain_ts: null,
-      item_current: args.total !== void 0 ? 0 : null,
-      item_total: args.total ?? null,
-      item_unit: args.unit || "\u9879",
-      stage_history: [
-        { index: 1, name: stages[0], started_ts: now, ended_ts: null, note: args.note || "" }
-      ],
-      auto_close_sec: DEFAULT_AUTO_CLOSE_SEC,
-      status: "in_progress",
-      done_ts: null
+  const explicitTitle = typeof args.task === "string" ? args.task.trim() : "";
+  if (explicitTitle) {
+    const runningMatches = Object.values(store.tasks).filter((t) => t.status !== "done" && t.task === explicitTitle).sort((a, b) => Number(b.updated_ts ?? b.start_ts ?? 0) - Number(a.updated_ts ?? a.start_ts ?? 0));
+    if (runningMatches.length > 0) {
+      return { taskId: runningMatches[0].task_id, taskObj: runningMatches[0], ambiguous: null };
+    }
+    const anyMatches = Object.values(store.tasks).filter((t) => t.task === explicitTitle).sort((a, b) => Number(b.updated_ts ?? b.start_ts ?? 0) - Number(a.updated_ts ?? a.start_ts ?? 0));
+    if (anyMatches.length > 0) {
+      return { taskId: anyMatches[0].task_id, taskObj: anyMatches[0], ambiguous: null };
+    }
+  }
+  if (sessionKey && sessionTaskMap.has(sessionKey)) {
+    const boundId = sessionTaskMap.get(sessionKey);
+    if (store.tasks[boundId]) {
+      return { taskId: boundId, taskObj: store.tasks[boundId], ambiguous: null };
+    }
+  }
+  const runningAll = Object.values(store.tasks).filter((t) => t.status !== "done");
+  if (runningAll.length === 1) {
+    return { taskId: runningAll[0].task_id, taskObj: runningAll[0], ambiguous: null };
+  }
+  if (runningAll.length > 1) {
+    return { taskId: null, taskObj: null, ambiguous: runningAll };
+  }
+  if (store.active_task_id && store.tasks[store.active_task_id]) {
+    return {
+      taskId: store.active_task_id,
+      taskObj: store.tasks[store.active_task_id],
+      ambiguous: null
     };
-    writeJsonAtomic(STATE_FILE, state);
-    return state;
   }
-  if (action === "step") {
-    let state = readJsonSafe(STATE_FILE);
-    if (!state || state.status === "done") {
-      const count = Math.max(args.index ?? 1, 4);
-      const stages2 = Array.from({ length: count }, (_, i) => `\u9636\u6BB5 ${i + 1}`);
-      state = {
-        task_id: `${Math.floor(now * 1e3)}-${crypto.randomBytes(3).toString("hex")}`,
-        task: args.task || "\u5F53\u524D\u4EFB\u52A1",
+  return { taskId: null, taskObj: null, ambiguous: null };
+}
+function summarizeTask(t) {
+  if (!t) return "\u65E0\u4EFB\u52A1";
+  const stages = Array.isArray(t.stages) ? t.stages : [];
+  const idx = Math.max(1, Math.min(stages.length || 1, Number(t.current_index || 1)));
+  const stageName = stages[idx - 1] || "\u6267\u884C\u4E2D";
+  const statusLabel = t.status === "done" ? "\u5DF2\u5B8C\u6210 (100%)" : `\u8FDB\u884C\u4E2D [${idx}/${stages.length || 1}] ${stageName}`;
+  return `[taskId=${t.task_id}] \u4EFB\u52A1\u300C${t.task || "Agent \u4EFB\u52A1"}\u300D${statusLabel}${t.note ? " \u2014 " + t.note : ""}`;
+}
+function applyProgressAction(args, sessionKey) {
+  return withFileLock(() => {
+    const now = Date.now() / 1e3;
+    const store = readStore();
+    const action = args.action;
+    if (action === "status") {
+      const sorted = sortTasksForDisplay(store.tasks);
+      const running = sorted.filter((t) => t.status !== "done");
+      return {
+        ok: true,
+        store,
+        targetTask: running[0] || sorted[0] || null,
+        message: running.length > 0 ? `\u5F53\u524D\u5E76\u884C\u4EFB\u52A1 (${running.length} \u4E2A)\uFF1A${running.map(summarizeTask).join(" | ")}` : sorted.length > 0 ? `\u5F53\u524D\u65E0\u8FDB\u884C\u4E2D\u4EFB\u52A1\uFF0C\u6700\u8FD1\u5B8C\u6210\uFF1A${summarizeTask(sorted[0])}` : "\u5F53\u524D\u6682\u65E0\u8FDB\u884C\u4E2D\u7684\u8FDB\u5EA6\u6761\u4EFB\u52A1\u3002"
+      };
+    }
+    if (action === "clear_done") {
+      let removed = 0;
+      for (const [tid, t] of Object.entries(store.tasks)) {
+        if (t.status === "done") {
+          delete store.tasks[tid];
+          removed++;
+        }
+      }
+      pruneStore(store, now);
+      writeJsonAtomic(STATE_FILE, store);
+      return {
+        ok: true,
+        store,
+        targetTask: null,
+        message: `ok (clear_done) \u2014 \u5DF2\u6E05\u7406 ${removed} \u6761\u5DF2\u5B8C\u6210\u4EFB\u52A1\u5361\u7247\u3002`
+      };
+    }
+    if (action === "remove") {
+      const resolved = resolveTargetTask(store, args, sessionKey);
+      if (resolved.ambiguous) {
+        const list = resolved.ambiguous.map((t) => `${t.task_id}(${t.task})`).join(", ");
+        return {
+          ok: false,
+          store,
+          targetTask: null,
+          message: `\u672A\u6267\u884C remove\uFF1A\u5F53\u524D\u6709\u591A\u4E2A\u5E76\u884C\u4EFB\u52A1 [${list}]\uFF0C\u8BF7\u663E\u5F0F\u4F20\u5165 taskId\u3002`
+        };
+      }
+      if (resolved.taskId && store.tasks[resolved.taskId]) {
+        const name = store.tasks[resolved.taskId].task;
+        delete store.tasks[resolved.taskId];
+        pruneStore(store, now);
+        writeJsonAtomic(STATE_FILE, store);
+        return {
+          ok: true,
+          store,
+          targetTask: null,
+          message: `ok (remove) \u2014 \u5DF2\u79FB\u9664\u4EFB\u52A1\u5361\u7247\u300C${name}\u300D(${resolved.taskId})\u3002`
+        };
+      }
+      return { ok: true, store, targetTask: null, message: "ok (remove) \u2014 \u672A\u627E\u5230\u5BF9\u5E94\u4EFB\u52A1\u3002" };
+    }
+    if (action === "start") {
+      const stages = (args.stages || "\u51C6\u5907,\u6267\u884C,\u9A8C\u8BC1").split(",").map((s) => s.trim()).filter(Boolean);
+      if (stages.length === 0) stages.push("\u9636\u6BB5 1");
+      const estTotalSec = Math.max(20, Number(args.estMin ?? 5) * 60);
+      const requestedId = typeof args.taskId === "string" ? args.taskId.trim() : "";
+      const taskId = requestedId || makeTaskId(now);
+      const taskObj = {
+        task_id: taskId,
+        task: (args.task || "Agent \u4EFB\u52A1").trim(),
         start_ts: now,
         updated_ts: now,
         stage_start_ts: now,
-        est_total_sec: 300,
-        calibrated_total_sec: 300,
-        stage_est_sec: 75,
-        stages: stages2,
+        est_total_sec: estTotalSec,
+        calibrated_total_sec: estTotalSec,
+        stage_est_sec: Math.max(12, estTotalSec / stages.length),
+        stages,
         current_index: 1,
-        stage_history: [],
+        note: args.note || "",
+        custom_pct: null,
+        override_remain_sec: null,
+        override_remain_ts: null,
+        item_current: args.total !== void 0 ? 0 : null,
+        item_total: args.total ?? null,
+        item_unit: args.unit || "\u9879",
+        stage_history: [
+          { index: 1, name: stages[0], started_ts: now, ended_ts: null, note: args.note || "" }
+        ],
         auto_close_sec: DEFAULT_AUTO_CLOSE_SEC,
-        status: "in_progress"
+        status: "in_progress",
+        done_ts: null
+      };
+      store.tasks[taskId] = taskObj;
+      store.active_task_id = taskId;
+      if (sessionKey) sessionTaskMap.set(sessionKey, taskId);
+      pruneStore(store, now);
+      writeJsonAtomic(STATE_FILE, store);
+      const activeCount = Object.values(store.tasks).filter((t) => t.status !== "done").length;
+      return {
+        ok: true,
+        store,
+        targetTask: taskObj,
+        message: `ok (start) ${summarizeTask(taskObj)}\uFF08\u5F53\u524D\u5E76\u884C ${activeCount} \u4E2A\u4EFB\u52A1\uFF1B\u540E\u7EED step/tick/done \u8BF7\u52A1\u5FC5\u4F20 taskId="${taskId}" \u907F\u514D\u5E76\u53D1\u9519\u4F4D\uFF1B\u8BF7\u52FF\u5728\u5BF9\u8BDD\u6B63\u6587\u8F93\u51FA\u6587\u672C\u8FDB\u5EA6\u6A2A\u5E45\uFF09\u3002`
       };
     }
-    const stages = Array.isArray(state.stages) && state.stages.length > 0 ? state.stages : ["\u6267\u884C\u4E2D"];
-    const prevIdx = Number(state.current_index ?? 1);
-    const newIdx = Math.max(1, Math.min(stages.length, Number(args.index ?? prevIdx)));
-    const history = Array.isArray(state.stage_history) ? state.stage_history : [];
-    if (newIdx !== prevIdx) {
-      for (const h of history) {
-        if (h.index === prevIdx && h.ended_ts == null) h.ended_ts = now;
+    if (action === "step") {
+      const resolved = resolveTargetTask(store, args, sessionKey);
+      if (resolved.ambiguous) {
+        const list = resolved.ambiguous.map((t) => `${t.task_id}\uFF1A\u300C${t.task}\u300D`).join("\uFF1B");
+        return {
+          ok: false,
+          store,
+          targetTask: null,
+          message: `\u62D2\u7EDD\u66F4\u65B0\uFF08\u9632\u6B62\u5E76\u53D1\u9519\u4F4D\uFF09\uFF1A\u5F53\u524D\u6709 ${resolved.ambiguous.length} \u4E2A\u5E76\u884C\u4EFB\u52A1\uFF08${list}\uFF09\uFF0C\u8C03\u7528 step \u65F6\u5FC5\u987B\u4F20\u5165 taskId\uFF08\u6216\u4E0E start \u4E00\u81F4\u7684 task \u540D\u79F0\uFF09\uFF01`
+        };
       }
-      state.stage_start_ts = now;
-      history.push({
-        index: newIdx,
-        name: stages[newIdx - 1],
-        started_ts: now,
-        ended_ts: null,
-        note: args.note || ""
-      });
-    } else if (args.note !== void 0 && history.length > 0) {
-      history[history.length - 1].note = args.note;
+      let taskId = resolved.taskId;
+      let taskObj = resolved.taskObj;
+      if (!taskObj || taskObj.status === "done") {
+        taskId = taskId || makeTaskId(now);
+        const count = Math.max(args.index ?? 1, 4);
+        const stages2 = args.stages && args.stages.trim() ? args.stages.split(",").map((s) => s.trim()).filter(Boolean) : Array.from({ length: count }, (_, i) => `\u9636\u6BB5 ${i + 1}`);
+        taskObj = {
+          task_id: taskId,
+          task: (args.task || "\u5F53\u524D\u4EFB\u52A1").trim(),
+          start_ts: now,
+          updated_ts: now,
+          stage_start_ts: now,
+          est_total_sec: 300,
+          calibrated_total_sec: 300,
+          stage_est_sec: 75,
+          stages: stages2,
+          current_index: 1,
+          stage_history: [],
+          auto_close_sec: DEFAULT_AUTO_CLOSE_SEC,
+          status: "in_progress"
+        };
+        store.tasks[taskId] = taskObj;
+      }
+      const stages = Array.isArray(taskObj.stages) && taskObj.stages.length > 0 ? taskObj.stages : ["\u6267\u884C\u4E2D"];
+      const prevIdx = Number(taskObj.current_index ?? 1);
+      const newIdx = Math.max(1, Math.min(stages.length, Number(args.index ?? prevIdx)));
+      const history = Array.isArray(taskObj.stage_history) ? taskObj.stage_history : [];
+      if (newIdx !== prevIdx) {
+        for (const h of history) {
+          if (h.index === prevIdx && h.ended_ts == null) h.ended_ts = now;
+        }
+        taskObj.stage_start_ts = now;
+        history.push({
+          index: newIdx,
+          name: stages[newIdx - 1],
+          started_ts: now,
+          ended_ts: null,
+          note: args.note || ""
+        });
+      } else if (args.note !== void 0 && history.length > 0) {
+        history[history.length - 1].note = args.note;
+      }
+      taskObj.stage_history = history.slice(-30);
+      taskObj.current_index = newIdx;
+      taskObj.updated_ts = now;
+      if (args.note !== void 0) taskObj.note = args.note;
+      taskObj.custom_pct = args.pct !== void 0 ? args.pct : null;
+      if (args.current !== void 0) taskObj.item_current = args.current;
+      if (args.total !== void 0) taskObj.item_total = args.total;
+      if (args.unit !== void 0) taskObj.item_unit = args.unit;
+      calibrateOnStep(taskObj, newIdx, args.remainMin, now);
+      taskObj.status = "in_progress";
+      taskObj.done_ts = null;
+      store.active_task_id = taskId;
+      if (sessionKey) sessionTaskMap.set(sessionKey, taskId);
+      pruneStore(store, now);
+      writeJsonAtomic(STATE_FILE, store);
+      return {
+        ok: true,
+        store,
+        targetTask: taskObj,
+        message: `ok (step) ${summarizeTask(taskObj)}\u3002\u8FDB\u5EA6\u4EC5\u5728\u4FA7\u8FB9\u680F\u5C55\u793A\uFF0C\u8BF7\u52FF\u5728\u5BF9\u8BDD\u6B63\u6587\u8F93\u51FA\u6587\u672C\u8FDB\u5EA6\u6A2A\u5E45\u3002`
+      };
     }
-    state.stage_history = history.slice(-30);
-    state.current_index = newIdx;
-    state.updated_ts = now;
-    if (args.note !== void 0) state.note = args.note;
-    state.custom_pct = args.pct !== void 0 ? args.pct : null;
-    if (args.current !== void 0) state.item_current = args.current;
-    if (args.total !== void 0) state.item_total = args.total;
-    if (args.unit !== void 0) state.item_unit = args.unit;
-    calibrateOnStep(state, newIdx, args.remainMin, now);
-    state.status = "in_progress";
-    state.done_ts = null;
-    writeJsonAtomic(STATE_FILE, state);
-    return state;
-  }
-  if (action === "tick") {
-    const state = readJsonSafe(STATE_FILE);
-    if (!state) return null;
-    state.updated_ts = now;
-    if (args.current !== void 0) state.item_current = args.current;
-    if (args.total !== void 0) state.item_total = args.total;
-    if (args.unit !== void 0) state.item_unit = args.unit;
-    if (args.pct !== void 0) state.custom_pct = args.pct;
-    if (args.remainMin !== void 0) {
-      const remSec = Math.max(5, Number(args.remainMin) * 60);
-      state.override_remain_sec = remSec;
-      state.override_remain_ts = now;
-      state.calibrated_total_sec = Math.max(0, now - Number(state.start_ts ?? now)) + remSec;
+    if (action === "tick") {
+      const resolved = resolveTargetTask(store, args, sessionKey);
+      if (resolved.ambiguous) {
+        const list = resolved.ambiguous.map((t) => `${t.task_id}\uFF1A\u300C${t.task}\u300D`).join("\uFF1B");
+        return {
+          ok: false,
+          store,
+          targetTask: null,
+          message: `\u62D2\u7EDD\u66F4\u65B0\uFF08\u9632\u6B62\u5E76\u53D1\u9519\u4F4D\uFF09\uFF1A\u5F53\u524D\u6709 ${resolved.ambiguous.length} \u4E2A\u5E76\u884C\u4EFB\u52A1\uFF08${list}\uFF09\uFF0C\u8C03\u7528 tick \u65F6\u5FC5\u987B\u4F20\u5165 taskId\uFF01`
+        };
+      }
+      const taskObj = resolved.taskObj;
+      if (!taskObj) {
+        return { ok: false, store, targetTask: null, message: "\u672A\u627E\u5230\u5BF9\u5E94\u4EFB\u52A1\uFF0C\u8BF7\u5148\u8C03\u7528 start\u3002" };
+      }
+      taskObj.updated_ts = now;
+      if (args.current !== void 0) taskObj.item_current = args.current;
+      if (args.total !== void 0) taskObj.item_total = args.total;
+      if (args.unit !== void 0) taskObj.item_unit = args.unit;
+      if (args.pct !== void 0) taskObj.custom_pct = args.pct;
+      if (args.remainMin !== void 0) {
+        const remSec = Math.max(5, Number(args.remainMin) * 60);
+        taskObj.override_remain_sec = remSec;
+        taskObj.override_remain_ts = now;
+        taskObj.calibrated_total_sec = Math.max(0, now - Number(taskObj.start_ts ?? now)) + remSec;
+      }
+      if (args.note !== void 0) taskObj.note = args.note;
+      writeJsonAtomic(STATE_FILE, store);
+      return {
+        ok: true,
+        store,
+        targetTask: taskObj,
+        message: `ok (tick) ${summarizeTask(taskObj)}\u3002`
+      };
     }
-    if (args.note !== void 0) state.note = args.note;
-    writeJsonAtomic(STATE_FILE, state);
-    return state;
-  }
-  if (action === "done") {
-    const state = readJsonSafe(STATE_FILE) || {
-      task_id: `${Math.floor(now * 1e3)}-${crypto.randomBytes(3).toString("hex")}`,
-      task: "\u5F53\u524D\u4EFB\u52A1",
-      start_ts: now,
-      est_total_sec: 0,
-      stages: ["\u5B8C\u6210"],
-      current_index: 1,
-      stage_history: []
-    };
-    const history = Array.isArray(state.stage_history) ? state.stage_history : [];
-    for (const h of history) {
-      if (h.ended_ts == null) h.ended_ts = now;
+    if (action === "done") {
+      const resolved = resolveTargetTask(store, args, sessionKey);
+      if (resolved.ambiguous) {
+        const list = resolved.ambiguous.map((t) => `${t.task_id}\uFF1A\u300C${t.task}\u300D`).join("\uFF1B");
+        return {
+          ok: false,
+          store,
+          targetTask: null,
+          message: `\u62D2\u7EDD\u5B8C\u6210\uFF08\u9632\u6B62\u8BEF\u5173\u5176\u4ED6\u4EFB\u52A1\uFF09\uFF1A\u5F53\u524D\u6709 ${resolved.ambiguous.length} \u4E2A\u5E76\u884C\u4EFB\u52A1\uFF08${list}\uFF09\uFF0C\u8C03\u7528 done \u65F6\u5FC5\u987B\u4F20\u5165 taskId\uFF01`
+        };
+      }
+      let taskId = resolved.taskId;
+      let taskObj = resolved.taskObj;
+      if (!taskObj) {
+        taskId = taskId || makeTaskId(now);
+        taskObj = {
+          task_id: taskId,
+          task: (args.task || "\u5F53\u524D\u4EFB\u52A1").trim(),
+          start_ts: now,
+          est_total_sec: 0,
+          stages: ["\u5B8C\u6210"],
+          current_index: 1,
+          stage_history: []
+        };
+        store.tasks[taskId] = taskObj;
+      }
+      const history = Array.isArray(taskObj.stage_history) ? taskObj.stage_history : [];
+      for (const h of history) {
+        if (h.ended_ts == null) h.ended_ts = now;
+      }
+      taskObj.stage_history = history;
+      taskObj.status = "done";
+      taskObj.done_ts = now;
+      taskObj.updated_ts = now;
+      taskObj.current_index = Array.isArray(taskObj.stages) && taskObj.stages.length > 0 ? taskObj.stages.length : 1;
+      if (args.note !== void 0) taskObj.note = args.note;
+      if (taskObj.auto_close_sec == null) taskObj.auto_close_sec = DEFAULT_AUTO_CLOSE_SEC;
+      if (taskObj.item_total != null) taskObj.item_current = taskObj.item_total;
+      if (sessionKey && sessionTaskMap.get(sessionKey) === taskId) {
+        sessionTaskMap.delete(sessionKey);
+      }
+      pruneStore(store, now);
+      writeJsonAtomic(STATE_FILE, store);
+      return {
+        ok: true,
+        store,
+        targetTask: taskObj,
+        message: `ok (done) ${summarizeTask(taskObj)}\u3002\u8FDB\u5EA6\u4EC5\u5728\u4FA7\u8FB9\u680F\u5C55\u793A\uFF0C\u8BF7\u52FF\u5728\u5BF9\u8BDD\u6B63\u6587\u8F93\u51FA\u6587\u672C\u8FDB\u5EA6\u6A2A\u5E45\u3002`
+      };
     }
-    state.stage_history = history;
-    state.status = "done";
-    state.done_ts = now;
-    state.updated_ts = now;
-    state.current_index = Array.isArray(state.stages) && state.stages.length > 0 ? state.stages.length : 1;
-    if (args.note !== void 0) state.note = args.note;
-    if (state.auto_close_sec == null) state.auto_close_sec = DEFAULT_AUTO_CLOSE_SEC;
-    if (state.item_total != null) state.item_current = state.item_total;
-    writeJsonAtomic(STATE_FILE, state);
-    return state;
-  }
-  return null;
+    return { ok: false, store, targetTask: null, message: `\u672A\u77E5 action: ${action}` };
+  });
 }
-function buildSnapshot() {
+function buildSnapshot(storeOverride = null) {
+  const store = storeOverride || readStore();
+  const tasks = sortTasksForDisplay(store.tasks);
   return {
-    state: readJsonSafe(STATE_FILE),
-    serverNow: Date.now() / 1e3
+    version: 2,
+    serverNow: Date.now() / 1e3,
+    tasks,
+    state: tasks[0] || null
   };
 }
-function summarizeSnapshot(snap) {
-  const s = snap.state;
-  if (!s) {
-    return "\u5F53\u524D\u6682\u65E0\u8FDB\u884C\u4E2D\u7684\u8FDB\u5EA6\u6761\u4EFB\u52A1\u3002";
+function getSessionKey(extra) {
+  if (extra && typeof extra.sessionId === "string" && extra.sessionId.trim()) {
+    return extra.sessionId.trim();
   }
-  const stages = Array.isArray(s.stages) ? s.stages : [];
-  const idx = Math.max(1, Math.min(stages.length || 1, Number(s.current_index || 1)));
-  const stageName = stages[idx - 1] || "\u6267\u884C\u4E2D";
-  const statusLabel = s.status === "done" ? "\u5DF2\u5B8C\u6210 (100%)" : `\u8FDB\u884C\u4E2D [${idx}/${stages.length || 1}] ${stageName}`;
-  return `\u4EFB\u52A1\u300C${s.task || "Agent \u4EFB\u52A1"}\u300D${statusLabel}${s.note ? " \u2014 " + s.note : ""}`;
+  return null;
 }
 var server = new McpServer(
   {
     name: "task-progress-bar",
-    version: "1.2.0"
+    version: "1.3.0"
   },
   {
     capabilities: {
@@ -21819,7 +22115,7 @@ server.registerResource(
   APP_URI,
   {
     title: "\u5B9E\u65F6\u8FDB\u5EA6\u6761",
-    description: "Antigravity \u4FA7\u8FB9\u680F\u5355\u5B9E\u4F8B\u5B9E\u65F6\u52A8\u6001\u8FDB\u5EA6\u6761\uFF08\u5E73\u6ED1\u767E\u5206\u6BD4\u3001\u6D41\u5149\u52A8\u753B\u3001\u5B9E\u65F6\u5012\u8BA1\u65F6 ETA\uFF09\u3002",
+    description: "Antigravity \u4FA7\u8FB9\u680F\u5355\u5B9E\u4F8B\u5B9E\u65F6\u52A8\u6001\u8FDB\u5EA6\u6761\uFF08\u652F\u6301\u591A\u4EFB\u52A1\u5E76\u884C\u591A\u5361\u7247\u5C55\u793A\u3001\u72EC\u7ACB\u8BA1\u65F6\u3001\u5E73\u6ED1\u767E\u5206\u6BD4\u3001\u6D41\u5149\u52A8\u753B\u4E0E\u5012\u8BA1\u65F6 ETA\uFF09\u3002",
     mimeType: APP_MIME,
     _meta: {
       ui: {
@@ -21856,7 +22152,7 @@ server.registerTool(
   "open_progress_panel",
   {
     title: "\u5B9E\u65F6\u8FDB\u5EA6\u6761",
-    description: "\u5728 Antigravity \u4FA7\u8FB9\u680F\u6253\u5F00\uFF08\u6216\u805A\u7126\u5237\u65B0\uFF09\u5355\u4E00\u5B9E\u65F6\u52A8\u6001\u8FDB\u5EA6\u6761\u9762\u677F\uFF1B\u4E0D\u4F1A\u5728\u5BF9\u8BDD\u4E2D\u5185\u8054\u663E\u793A\uFF0C\u4E5F\u4E0D\u4F1A\u5F39\u51FA\u7CFB\u7EDF\u684C\u9762\u7A97\u53E3\u3002\u652F\u6301\u7A7A\u53C2\u6570\u8C03\u7528\u3002",
+    description: "\u5728 Antigravity \u4FA7\u8FB9\u680F\u6253\u5F00\uFF08\u6216\u805A\u7126\u5237\u65B0\uFF09\u5B9E\u65F6\u52A8\u6001\u8FDB\u5EA6\u6761\u9762\u677F\uFF1B\u591A\u4EFB\u52A1\u5E76\u884C\u65F6\u5728\u540C\u4E00\u4FA7\u8FB9\u680F\u5185\u5206\u5361\u7247\u5C55\u793A\uFF0C\u4E0D\u5728\u5BF9\u8BDD\u4E2D\u5185\u8054\u663E\u793A\uFF0C\u4E5F\u4E0D\u5F39\u51FA\u7CFB\u7EDF\u684C\u9762\u7A97\u53E3\u3002\u652F\u6301\u7A7A\u53C2\u6570\u8C03\u7528\u3002",
     inputSchema: {},
     _meta: {
       ui: {
@@ -21869,11 +22165,12 @@ server.registerTool(
   },
   async () => {
     const snap = buildSnapshot();
+    const runningCount = snap.tasks.filter((t) => t.status !== "done").length;
     return {
       content: [
         {
           type: "text",
-          text: `ok \u2014 \u4FA7\u8FB9\u680F\u5B9E\u65F6\u8FDB\u5EA6\u6761\u5DF2\u5C31\u7EEA\uFF08${summarizeSnapshot(snap)}\uFF09\u3002\u4EC5\u5728\u4FA7\u8FB9\u680F\u5C55\u793A\uFF0C\u8BF7\u52FF\u5728\u5BF9\u8BDD\u6B63\u6587\u590D\u8FF0\u6587\u672C\u8FDB\u5EA6\u6A2A\u5E45\u3002`
+          text: `ok \u2014 \u4FA7\u8FB9\u680F\u5B9E\u65F6\u8FDB\u5EA6\u6761\u5DF2\u5C31\u7EEA\uFF08\u5F53\u524D\u8FDB\u884C\u4E2D ${runningCount} \u4E2A\uFF0C\u603B\u5361\u7247 ${snap.tasks.length} \u4E2A\uFF09\u3002\u4EC5\u5728\u4FA7\u8FB9\u680F\u5C55\u793A\uFF0C\u8BF7\u52FF\u5728\u5BF9\u8BDD\u6B63\u6587\u590D\u8FF0\u6587\u672C\u8FDB\u5EA6\u6A2A\u5E45\u3002`
         }
       ],
       structuredContent: snap
@@ -21884,10 +22181,11 @@ server.registerTool(
   "update_progress",
   {
     title: "\u66F4\u65B0\u4EFB\u52A1\u5B9E\u65F6\u8FDB\u5EA6",
-    description: "\u9759\u9ED8\u66F4\u65B0\u5171\u4EAB\u8FDB\u5EA6\u72B6\u6001\uFF08start/step/tick/done/status\uFF09\uFF0C\u7531\u4FA7\u8FB9\u680F\u5355\u4E00\u5B9E\u65F6\u8FDB\u5EA6\u6761\u9762\u677F\u81EA\u52A8\u5237\u65B0\uFF1B\u4E0D\u5728\u5BF9\u8BDD\u4E2D\u6E32\u67D3\u5361\u7247\uFF0C\u4E5F\u4E0D\u5F39\u51FA\u684C\u9762\u60AC\u6D6E\u7A97\u3002",
+    description: "\u9759\u9ED8\u66F4\u65B0\u591A\u4EFB\u52A1\u5E76\u53D1\u8FDB\u5EA6\u72B6\u6001\uFF08start/step/tick/done/status/remove/clear_done\uFF09\uFF0C\u7531\u4FA7\u8FB9\u680F\u5355\u4E00\u9762\u677F\u6309 taskId \u5206\u5361\u7247\u5B9E\u65F6\u5237\u65B0\uFF1B\u591A\u4EFB\u52A1\u5E76\u884C\u65F6\uFF0Cstart \u4F1A\u8FD4\u56DE\u552F\u4E00 taskId\uFF08\u4E5F\u53EF\u81EA\u5B9A\u4E49\u4F20\u5165 taskId\uFF09\uFF0C\u540E\u7EED step/tick/done \u52A1\u5FC5\u4F20\u5165\u540C\u4E00 taskId \u4EE5\u5F7B\u5E95\u907F\u514D\u6807\u9898\u4E0E\u9636\u6BB5\u9519\u4F4D\u3002",
     inputSchema: {
-      action: external_exports.enum(["start", "step", "tick", "done", "status"]).describe("\u64CD\u4F5C\u7C7B\u578B"),
-      task: external_exports.string().optional().describe("start \u65F6\u5FC5\u586B\uFF1A\u4EFB\u52A1\u7B80\u79F0"),
+      action: external_exports.enum(["start", "step", "tick", "done", "status", "remove", "clear_done"]).describe("\u64CD\u4F5C\u7C7B\u578B"),
+      taskId: external_exports.string().optional().describe("\u4EFB\u52A1\u552F\u4E00 ID\uFF1Astart \u65F6\u53EF\u81EA\u5B9A\u4E49\u6216\u7559\u7A7A\u81EA\u52A8\u751F\u6210\uFF1B\u540E\u7EED step/tick/done/remove \u5F3A\u70C8\u5EFA\u8BAE\u4F20\u56DE start \u8FD4\u56DE\u7684 taskId\uFF0C\u786E\u4FDD\u5E76\u884C\u591A\u4EFB\u52A1\u4E92\u4E0D\u4E32\u53F0"),
+      task: external_exports.string().optional().describe("start \u65F6\u5FC5\u586B\uFF1A\u4EFB\u52A1\u7B80\u79F0\uFF1Bstep/done \u672A\u4F20 taskId \u65F6\u4E5F\u53EF\u4F5C\u7CBE\u786E\u5339\u914D\u56DE\u9000"),
       estMin: external_exports.number().optional().describe("start \u65F6\u53EF\u9009\uFF1A\u9884\u8BA1\u603B\u8017\u65F6\uFF08\u5206\u949F\uFF09"),
       stages: external_exports.string().optional().describe("start \u65F6\u5FC5\u586B\uFF1A\u9017\u53F7\u5206\u9694\u9636\u6BB5\u540D\u79F0\u5217\u8868"),
       index: external_exports.number().int().optional().describe("step \u65F6\u5FC5\u586B\uFF1A\u5F53\u524D\u9636\u6BB5\u5E8F\u53F7\uFF08\u4ECE 1 \u5F00\u59CB\uFF09"),
@@ -21899,17 +22197,15 @@ server.registerTool(
       note: external_exports.string().optional().describe("\u5F53\u524D\u9636\u6BB5\u52A8\u4F5C\u7B80\u8FF0")
     }
   },
-  async (args) => {
-    applyProgressAction(args);
-    const snap = buildSnapshot();
+  async (args, extra) => {
+    const res = applyProgressAction(args, getSessionKey(extra));
+    const snap = buildSnapshot(res.store);
     return {
-      content: [
-        {
-          type: "text",
-          text: `ok (${args.action}) \u2014 ${summarizeSnapshot(snap)}\u3002\u8FDB\u5EA6\u4EC5\u5728\u4FA7\u8FB9\u680F\u5B9E\u65F6\u5C55\u793A\uFF0C\u8BF7\u52FF\u5728\u5BF9\u8BDD\u6B63\u6587\u8F93\u51FA\u6587\u672C\u8FDB\u5EA6\u6A2A\u5E45\u3002`
-        }
-      ],
-      structuredContent: snap
+      content: [{ type: "text", text: res.message }],
+      structuredContent: {
+        ...snap,
+        taskId: res.targetTask?.task_id || null
+      }
     };
   }
 );
@@ -21917,7 +22213,7 @@ server.registerTool(
   "app_get_progress",
   {
     title: "\u83B7\u53D6\u5B9E\u65F6\u8FDB\u5EA6\u5FEB\u7167",
-    description: "\u4F9B\u4FA7\u8FB9\u680F\u9762\u677F\u5185\u90E8\u8F6E\u8BE2\u6700\u65B0\u8FDB\u5EA6\u72B6\u6001\u6587\u4EF6\u3002",
+    description: "\u4F9B\u4FA7\u8FB9\u680F\u9762\u677F\u5185\u90E8\u8F6E\u8BE2\u6700\u65B0\u591A\u4EFB\u52A1\u8FDB\u5EA6\u72B6\u6001\u3002",
     inputSchema: {},
     _meta: {
       ui: {
@@ -21927,6 +22223,50 @@ server.registerTool(
   },
   async () => {
     const snap = buildSnapshot();
+    return {
+      content: [{ type: "text", text: "ok" }],
+      structuredContent: snap
+    };
+  }
+);
+server.registerTool(
+  "app_dismiss_task",
+  {
+    title: "\u5173\u95ED\u5355\u4E2A\u4EFB\u52A1\u5361\u7247",
+    description: "\u4F9B\u4FA7\u8FB9\u680F\u9762\u677F\u5185\u90E8\u79FB\u9664\u6307\u5B9A taskId \u7684\u4EFB\u52A1\u5361\u7247\u3002",
+    inputSchema: {
+      taskId: external_exports.string().describe("\u8981\u79FB\u9664\u7684\u4EFB\u52A1 ID")
+    },
+    _meta: {
+      ui: {
+        visibility: ["app"]
+      }
+    }
+  },
+  async (args) => {
+    const res = applyProgressAction({ action: "remove", taskId: args.taskId }, null);
+    const snap = buildSnapshot(res.store);
+    return {
+      content: [{ type: "text", text: "ok" }],
+      structuredContent: snap
+    };
+  }
+);
+server.registerTool(
+  "app_clear_done",
+  {
+    title: "\u6E05\u7A7A\u5168\u90E8\u5DF2\u5B8C\u6210\u5361\u7247",
+    description: "\u4F9B\u4FA7\u8FB9\u680F\u9762\u677F\u5185\u90E8\u4E00\u952E\u6E05\u7A7A\u5DF2\u5B8C\u6210\u4EFB\u52A1\u5361\u7247\u3002",
+    inputSchema: {},
+    _meta: {
+      ui: {
+        visibility: ["app"]
+      }
+    }
+  },
+  async () => {
+    const res = applyProgressAction({ action: "clear_done" }, null);
+    const snap = buildSnapshot(res.store);
     return {
       content: [{ type: "text", text: "ok" }],
       structuredContent: snap
